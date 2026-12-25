@@ -34,6 +34,21 @@ async fn main() {
     std::process::exit(0);
 }
 
+fn report_clip(clip: &recorder::Clip) {
+    let prefix = if let Some(reason) = clip.partial {
+        eprintln!("{}", reason.notice());
+        "Saved partial clip:"
+    } else {
+        "Saved"
+    };
+    println!(
+        "{prefix} {} ({} bytes, {:.1} s)",
+        clip.path.display(),
+        clip.bytes,
+        clip.elapsed.as_secs_f64()
+    );
+}
+
 async fn run() -> AppResult<()> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if matches!(args.as_slice(), [])
@@ -77,7 +92,7 @@ async fn run() -> AppResult<()> {
                 tokio::select! {
                     result = &mut rec => {
                         let clip = result?;
-                        println!("Saved {} ({} bytes, {:.1} s)", clip.path.display(), clip.bytes, clip.elapsed.as_secs_f64());
+                        report_clip(&clip);
                         return Ok(())
                     }
                     Ok(()) = status.changed() => {
@@ -89,7 +104,7 @@ async fn run() -> AppResult<()> {
                     }
                     _ = portal::wait_for_stop(&mut ctrl) => {
                         let clip = tokio::time::timeout(Duration::from_secs(12), &mut rec).await??;
-                        println!("Saved {} ({} bytes, {:.1} s)", clip.path.display(), clip.bytes, clip.elapsed.as_secs_f64());
+                        report_clip(&clip);
                         return Ok(())
                     }
                 }

@@ -112,7 +112,7 @@ class Portal:
                         properties["source_type"] = variant("u", 1 if self.mode == "monitor" else 2)
                     result["streams"] = variant("a(ua{sv})", [(node, properties)])
             elif method == "OpenPipeWireRemote":
-                assert self.mode in ("window", "revoked", "hidden", "delayed", "workspace_lost", "disappeared", "no_input", "session_lost") and args == (self.sessions[sender], {})
+                assert self.mode in ("window", "revoked", "hidden", "delayed", "workspace_lost", "disappeared", "no_input", "session_lost", "source_ended") and args == (self.sessions[sender], {})
                 # The connected descriptor addresses only the private test server.
                 remote = socket.socket(socket.AF_UNIX)
                 remote.connect(str(self.socket))
@@ -244,33 +244,44 @@ def run_cases(app, root, env, portal, control):
                 assert elapsed < 5, "the Closed signal did not stop the encoder"
         print(f"{mode}: PASS", flush=True)
 
-    for mode in ("disappeared", "no_input", "workspace_lost", "session_lost"):
+    for mode in ("disappeared", "no_input", "workspace_lost", "session_lost", "source_ended"):
         portal.mode = mode
         portal.calls.clear()
         portal.closures.clear()
         old_sessions = set(portal.sessions)
         marker, encoder = root/("control-"+mode), root/("encoder-"+mode)
+        ingress = root/("ingress-"+mode)
         control.marker, control.mode = marker, "normal"
         state = root/("case-"+mode)
         var = {
             **env,"XDG_STATE_HOME":str(state),"FRAMESKALD_FIXTURE_CONSENT":mode,
             "FRAMESKALD_FIXTURE_CONTROL_PID":str(marker),"FRAMESKALD_FIXTURE_ENCODER_PID":str(encoder),
+            "FRAMESKALD_FIXTURE_INGRESS_PID":str(ingress),
         }
         child = subprocess.Popen([app, "window", "12"],env=var, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         retired = control.path.with_suffix(".retired")
         try:
             wait_for(lambda: encoder.is_file() and encoder.stat().st_size, "recording encoder")
             (sender,) = set(portal.remotes) - old_sessions
-            time.sleep(.4)
+            time.sleep(1.15 if mode == "source_ended" else .4)
             began = time.monotonic()
             if mode == "session_lost":
                 control.path.rename(retired)
+            elif mode == "source_ended":
+                # Terminate the isolated generated source, not FrameSkald or the portal.
+                source_pid = int(ingress.read_text())
+                assert source_pid > 1 and source_pid != child.pid
+                os.kill(source_pid, signal.SIGTERM)
             else:
                 control.mode = mode
             wait_for(lambda: portal.closures == {sender}, mode, seconds=.85)
             stopped_ms = (time.monotonic() - began) * 1000
             stdout, stderr = child.communicate(timeout=9)
             assert child.returncode==0 and b"Recording window" in stderr, (stdout, stderr)
+            if mode == "source_ended":
+                assert b"Saved partial clip:" in stdout and b"source ended before recording was stopped" in stderr, (stdout,stderr)
+            else:
+                assert b"Saved partial clip:" not in stdout, (stdout,stderr)
             (clip,) = list((state/"frameskald").glob("*"))
             verify_pixels(clip)
             print(f"{mode}: PASS (close requested within {stopped_ms:.0f} ms)", flush=True)

@@ -54,11 +54,29 @@ pub enum Phase {
     Finalizing,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub enum PartialReason {
+    SourceEnded,
+    InputFailed,
+    OutputEnded,
+}
+
+impl PartialReason {
+    pub fn notice(self) -> &'static str {
+        match self {
+            Self::SourceEnded => "The live video source ended before recording was stopped.",
+            Self::InputFailed => "The live video pipe failed before recording was stopped.",
+            Self::OutputEnded => "The output process ended before recording was stopped.",
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Clip {
     pub path: PathBuf,
     pub bytes: u64,
     pub elapsed: Duration,
+    pub partial: Option<PartialReason>,
 }
 
 pub fn seconds(raw: u64) -> AppResult<u32> {
@@ -163,6 +181,7 @@ fn publish_clip(mut file: NamedTempFile, mode: Mode, elapsed: Duration) -> AppRe
         path: final_path.canonicalize()?,
         bytes,
         elapsed,
+        partial: None,
     })
 }
 
@@ -603,16 +622,21 @@ async fn capture_window(
     };
     let started = Instant::now();
     phase.send_replace(Phase::Recording(started));
-    let completed = tokio::select! {
+    let (completed, partial) = tokio::select! {
         biased;
-        _ = wait_for_stop(stop) => None,
-        _ = tokio::time::sleep(Duration::from_secs(u64::from(limit))) => None,
-        _ = indicator.process.wait() => None,
-        _ = grant.closed() => None,
-        _ = indicator.watcher.until_unreachable(&indicator.key) => None,
-        _ = update_timer(&mut indicator.input, started) => None,
-        result = pipeline.muxer.wait() => Some(result),
-        _ = forward_packets(&mut pipeline.from_ingress, &mut pipeline.to_muxer) => None,
+        _ = wait_for_stop(stop) => (None, None),
+        _ = tokio::time::sleep(Duration::from_secs(u64::from(limit))) => (None, None),
+        _ = indicator.process.wait() => (None, None),
+        _ = grant.closed() => (None, None),
+        _ = indicator.watcher.until_unreachable(&indicator.key) => (None, None),
+        _ = update_timer(&mut indicator.input, started) => (None, None),
+        result = pipeline.muxer.wait() => (Some(result), Some(PartialReason::OutputEnded)),
+        result = forward_packets(&mut pipeline.from_ingress, &mut pipeline.to_muxer) => {
+            (None, Some(match result {
+                Ok(()) => PartialReason::SourceEnded,
+                Err(_) => PartialReason::InputFailed,
+            }))
+        },
     };
     let elapsed = started.elapsed();
     phase.send_replace(Phase::Finalizing);
@@ -621,7 +645,18 @@ async fn capture_window(
     if !status.success() {
         return Err("The local WebM muxer could not finish. Nothing was saved.".into());
     }
-    publish_clip(output, Mode::Window, elapsed)
+    match publish_clip(output, Mode::Window, elapsed) {
+        Ok(mut clip) => {
+            clip.partial = partial;
+            Ok(clip)
+        }
+        Err(e) => match partial {
+            Some(reason) => {
+                Err(format!("{} No usable clip was saved. ({e})", reason.notice()).into())
+            }
+            None => Err(e),
+        },
+    }
 }
 
 #[cfg(test)]

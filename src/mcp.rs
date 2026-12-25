@@ -36,7 +36,13 @@ impl Server {
             let stopped = *job.stop.borrow();
             self.terminal = Some(match job.complete.await {
                 Ok(Ok(clip)) => {
-                    json!({"state":"complete","source":job.source.label(),"elapsed_ms":clip.elapsed.as_millis(),"bytes":clip.bytes,"saved_locally":true})
+                    let mut result = json!({"state":"complete","source":job.source.label(),
+                        "elapsed_ms":clip.elapsed.as_millis(),"bytes":clip.bytes,"saved_locally":true});
+                    if let Some(reason) = clip.partial {
+                        result["state"] = json!("partial");
+                        result["notice"] = json!(reason.notice());
+                    }
+                    result
                 }
                 _ if stopped => {
                     json!({"state":"canceled","source":job.source.label(),"saved_locally":false})
