@@ -1,0 +1,28 @@
+name: Linux checks
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 12
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_PROFILE_TEST_DEBUG: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust and media test dependencies
+        run: |
+          rustup toolchain install 1.87 --profile minimal --component rustfmt,clippy
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg gstreamer1.0-tools gstreamer1.0-plugins-base gstreamer1.0-plugins-good
+      - run: cargo +1.87 fmt --check
+      - run: cargo +1.87 clippy --locked --all-targets -- -D warnings
+      - run: cargo +1.87 test --locked

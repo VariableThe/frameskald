@@ -1,2 +1,31 @@
-# frameskald
-Local-first demo recording for Linux and Wayland
+# FrameSkald
+
+A small Linux screencast recorder for demos. Capture one Wayland window, not your whole desktop. Video stays local, with no audio or cursor.
+
+Inspired by the workflow of Clot on macOS. This is an independent Rust project; it does not reuse Clot's code or assets.
+
+## Try it
+
+Requires Linux, Rust 1.87+, GStreamer with the tools, base and good plugins. Real window mode also needs a Wayland session, the matching XDG Desktop Portal backend with window support, PipeWire, the GStreamer PipeWire plugin, and Zenity. The initial target is CachyOS/Hyprland with `xdg-desktop-portal-hyprland`.
+
+```sh
+cargo build --locked
+target/debug/frameskald sample 3    # generated pattern; no desktop access
+target/debug/frameskald window 90  # local confirmation, then choose one window
+```
+
+Window capture shows a timer and **Stop recording**. Closing that dialog also stops the recording. The CLI accepts Ctrl-C; a clip has a five-minute hard limit. Files are silent VP8/WebM in the private `frameskald` subdirectory of `${XDG_STATE_HOME:-$HOME/.local/state}`. Files get fresh names; existing files aren't overwritten. On failed recording the temporary file is discarded. After an uncatchable shutdown, a hidden `.clip-*.webm.part` may remain in that folder; remove it only after all recording processes finish. Uninstalling a locally built copy means removing the binary; there is no autostart or desktop configuration to revert.
+
+## Control it from a local agent
+
+Launch `target/debug/frameskald mcp` as a local stdio MCP server. It can record **only generated clips** by default. Launch it with `mcp --allow-window` to let this client *request* a real window. Real recording still needs an affirmative local prompt and a fresh portal window choice, every time.
+
+The tools are `discover`, `record_start`, `record_status` and `record_stop`. Start optionally accepts `source` (`synthetic` or, when enabled, `window`) and `max_seconds` (1–300). The other tools take no arguments. One request runs at a time per server process. Status returns only state, mode and basic size/timing; it does not return file paths, frames or window titles. Closing the client stops its recording.
+
+## What's not here
+
+No monitor or region capture, microphone, system audio, remote controls, text overlays or editing. The portal must identify the selected source as exactly one window. A successful but ambiguous or non-window response is rejected, even if the compositor's chooser shows more options. On Hyprland, geometry and workspace capture cannot be distinguished with the common source type used by its backend.
+
+Verification uses the CLI against generated footage and a private integration fixture with a mock portal and real PipeWire/GStreamer. A live chooser walkthrough with a non-sensitive test window remains to be done. See [CONTRIBUTING.md](CONTRIBUTING.md).
+
+No license has been selected for this repository yet.

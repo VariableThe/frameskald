@@ -1,0 +1,15 @@
+[package]
+name = "frameskald"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.87"
+publish = false
+
+[dependencies]
+futures-util = { version = "0.3.32", default-features = false, features = ["std"] }
+rustix = { version = "1.1.4", features = ["process"] }
+serde = "1.0.228"
+serde_json = "1.0.150"
+tempfile = "3.27.0"
+tokio = { version = "1.52.3", features = ["io-std", "io-util", "macros", "process", "rt-multi-thread", "signal", "sync", "time"] }
+zbus = { version = "5.16.0", default-features = false, features = ["tokio"] }
