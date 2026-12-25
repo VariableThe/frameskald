@@ -5,6 +5,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_util::StreamExt;
+use rustix::net::{Shutdown, shutdown};
 use tokio::sync::watch;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 use zbus::{Connection, Proxy, proxy::SignalStream};
@@ -78,7 +79,15 @@ impl WindowGrant {
             let proxy = Proxy::new(conn, SERVICE, path, SESSION).await?;
             proxy.call::<_, _, ()>("Close", &()).await
         }
-        let _ = tokio::time::timeout(Duration::from_secs(2), close(&self.conn, self.session)).await;
+        // Start revocation now, concurrently with the caller's EOS request.
+        // The local deadline is a failsafe if the server fails to revoke, and
+        // gives a responsive encoder a brief chance to queue EOS first.
+        let cutoff = Duration::from_millis(100);
+        let _ = tokio::join!(
+            tokio::time::timeout(cutoff, close(&self.conn, self.session)),
+            tokio::time::sleep(cutoff),
+        );
+        let _ = shutdown(&self.fd, Shutdown::Both);
         let _ = tokio::time::timeout(Duration::from_secs(1), self.conn.close()).await;
     }
 }

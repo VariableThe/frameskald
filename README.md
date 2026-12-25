@@ -6,7 +6,7 @@ Inspired by the workflow of Clot on macOS. This is an independent Rust project; 
 
 ## Try it
 
-Requires Linux, Rust 1.87+, GStreamer with the tools, base and good plugins. Real window mode also needs a Wayland session, the matching XDG Desktop Portal backend with window support, PipeWire, the GStreamer PipeWire plugin, and Zenity. The initial target is CachyOS/Hyprland with `xdg-desktop-portal-hyprland`.
+Requires Linux, Rust 1.87+, GStreamer with the tools, base and good plugins. Real window mode currently requires Hyprland, `hyprctl`, `xdg-desktop-portal-hyprland`, PipeWire, the GStreamer PipeWire plugin, and Zenity. FrameSkald checks that its Stop window is mapped before it starts consuming the stream.
 
 ```sh
 cargo build --locked
@@ -14,7 +14,7 @@ target/debug/frameskald sample 3    # generated pattern; no desktop access
 target/debug/frameskald window 90  # local confirmation, then choose one window
 ```
 
-Window capture shows a timer and **Stop recording**. Closing that dialog also stops the recording. The CLI accepts Ctrl-C; a clip has a five-minute hard limit. Files are silent VP8/WebM in the private `frameskald` subdirectory of `${XDG_STATE_HOME:-$HOME/.local/state}`. Files get fresh names; existing files aren't overwritten. On failed recording the temporary file is discarded. After an uncatchable shutdown, a hidden `.clip-*.webm.part` may remain in that folder; remove it only after all recording processes finish. Uninstalling a locally built copy means removing the binary; there is no autostart or desktop configuration to revert.
+Window capture shows a timer and **Stop recording**. Closing that dialog also stops the recording. The CLI accepts Ctrl-C; a clip has a five-minute hard limit. Files are silent VP8/WebM in the private `frameskald` subdirectory of `${XDG_STATE_HOME:-$HOME/.local/state}`. Files get fresh names; existing files aren't overwritten. This location and its parent directories must be trusted, real directories, not symlinks. At Stop, FrameSkald requests portal revocation and encoder finalization immediately; a short local timeout also disconnects the transport if the backend does not. A failed or abruptly revoked capture may be discarded instead of saving a broken file. After an uncatchable shutdown, a hidden `.clip-*.webm.part` may remain in that folder; remove it only after all recording processes finish. Uninstalling a locally built copy means removing the binary; there is no autostart or desktop configuration to revert.
 
 ## Control it from a local agent
 
@@ -26,6 +26,6 @@ The tools are `discover`, `record_start`, `record_status` and `record_stop`. Sta
 
 No monitor or region capture, microphone, system audio, remote controls, text overlays or editing. The portal must identify the selected source as exactly one window. A successful but ambiguous or non-window response is rejected, even if the compositor's chooser shows more options. On Hyprland, geometry and workspace capture cannot be distinguished with the common source type used by its backend.
 
-Verification uses the CLI against generated footage and a private integration fixture with a mock portal and real PipeWire/GStreamer. A live chooser walkthrough with a non-sensitive test window remains to be done. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Verification uses the CLI against generated footage and a private integration fixture with a mock portal and real PipeWire/GStreamer. Hosted CI runs the Rust and generated CLI tests; the full private portal fixture is a separate local check. A live chooser walkthrough with a non-sensitive test window remains to be done. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 No license has been selected for this repository yet.

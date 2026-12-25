@@ -83,10 +83,25 @@ fn stdio_round_trip_can_stop_a_generated_recording() {
         let response: Value =
             serde_json::from_str(&responses.recv_timeout(Duration::from_secs(5)).unwrap()).unwrap();
         assert_eq!(response["id"], id);
-        response["result"].clone()
+        if method == "initialize" && response.get("result").is_some() {
+            writeln!(
+                requests,
+                "{}",
+                json!({"jsonrpc":"2.0","method":"notifications/initialized"})
+            )
+            .unwrap();
+        }
+        response
+            .get("result")
+            .or_else(|| response.get("error"))
+            .cloned()
+            .unwrap()
     };
     assert_eq!(
-        rpc("initialize", json!({"protocolVersion":"2025-11-25"}))["serverInfo"]["name"],
+        rpc(
+            "initialize",
+            json!({"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"test-client","version":"1.0"}})
+        )["serverInfo"]["name"],
         "frameskald"
     );
     assert_eq!(
@@ -96,6 +111,8 @@ fn stdio_round_trip_can_stop_a_generated_recording() {
             .len(),
         4
     );
+    let unknown = rpc("tools/call", json!({"name":"unknown"}));
+    assert_eq!(unknown["code"], -32602);
     let denied = rpc(
         "tools/call",
         json!({"name":"record_start","arguments":{"source":"window"}}),

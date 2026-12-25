@@ -23,6 +23,7 @@ struct Job {
 #[derive(Default)]
 struct Server {
     allow_window: bool,
+    announced: bool,
     initialized: bool,
     job: Option<Job>,
     terminal: Option<Value>,
@@ -162,10 +163,29 @@ impl Server {
             return Some(error(id, -32600, "Invalid Request"));
         };
         // Notifications do not trigger recordings or other tools.
+        if id.is_none() && method == "notifications/initialized" && self.announced {
+            self.initialized = true;
+            return None;
+        }
         let id = id?;
         let result = match method {
-            "initialize" if !self.initialized => {
-                self.initialized = true;
+            "initialize" if !self.announced => {
+                if !msg
+                    .pointer("/params/protocolVersion")
+                    .is_some_and(Value::is_string)
+                    || !msg
+                        .pointer("/params/capabilities")
+                        .is_some_and(Value::is_object)
+                    || !msg
+                        .pointer("/params/clientInfo/name")
+                        .is_some_and(Value::is_string)
+                    || !msg
+                        .pointer("/params/clientInfo/version")
+                        .is_some_and(Value::is_string)
+                {
+                    return Some(error(Some(id), -32602, "Invalid initialize parameters."));
+                }
+                self.announced = true;
                 let requested = msg
                     .pointer("/params/protocolVersion")
                     .and_then(Value::as_str);
@@ -181,6 +201,12 @@ impl Server {
                 let Some(name) = msg.pointer("/params/name").and_then(Value::as_str) else {
                     return Some(error(Some(id), -32602, "A tool name is required."));
                 };
+                if !matches!(
+                    name,
+                    "discover" | "record_start" | "record_status" | "record_stop"
+                ) {
+                    return Some(error(Some(id), -32602, "Unknown tool."));
+                }
                 let empty = json!({});
                 let args = msg.pointer("/params/arguments").unwrap_or(&empty);
                 let (result, is_error) = match self.tool(name, args).await {

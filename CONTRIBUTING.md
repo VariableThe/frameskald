@@ -14,9 +14,9 @@ The optional portal fixture uses a private D-Bus, GStreamer with the PipeWire pl
 
 ```sh
 cargo build --locked
-FRAMESKALD_PRIVATE_TEST=1 dbus-run-session -- /usr/bin/python3 tests/portal_fixture.py target/debug/frameskald
+/usr/bin/python3 tests/portal_fixture.py target/debug/frameskald
 ```
 
-It substitutes only the consent dialog and portal. Real PipeWire and GStreamer transfer generated frames from one of two sources. It never touches your session's Wayland compositor, portal, or devices. This does **not** replace a user-approved test with the real chooser and one non-sensitive test window.
+The fixture launches its own D-Bus with no activation directories and verifies that it owns the portal name before making requests. It substitutes the consent dialog, mapped-control check and portal. Real PipeWire and GStreamer transfer generated frames from one of two sources. It never touches your session's Wayland compositor, portal, or devices. The fixture also holds the encoder paused to verify grant shutdown before finalization. Hosted CI does not run this Arch-oriented fixture; it runs the unit and generated CLI tests above. This does **not** replace a user-approved test with the real chooser and one non-sensitive test window.
 
 Do not include recordings, portal session handles, workstation details, local paths or unrelated changes in commits.

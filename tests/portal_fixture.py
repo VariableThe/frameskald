@@ -2,6 +2,8 @@
 import contextlib
 import json
 import os
+import signal
+import stat
 from pathlib import Path
 import shutil
 import socket
@@ -49,12 +51,20 @@ class Portal:
         self.errors = []
         self.closures = set()
         self.sessions = {}
+        self.remotes = {}
         self.conn = Gio.bus_get_sync(Gio.BusType.SESSION)
-        self.conn.call_sync(
+        result = self.conn.call_sync(
             "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
             "RequestName", variant("(su)", (NAME, 4)), None,
             Gio.DBusCallFlags.NONE, 1000, None,
         )
+        assert result.unpack() == (1,), "fixture did not become the primary portal owner"
+        owner = self.conn.call_sync(
+            "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus",
+            "GetNameOwner", variant("(s)", (NAME,)), None,
+            Gio.DBusCallFlags.NONE, 1000, None,
+        )
+        assert owner.unpack() == (self.conn.get_unique_name(),), "unexpected portal owner"
         spec = Gio.DBusNodeInfo.new_for_xml(portal_xml).interfaces[0]
         self.session_spec = Gio.DBusNodeInfo.new_for_xml(session_xml).interfaces[0]
         self.conn.register_object(ROOT, spec, self.call, self.property, None)
@@ -101,13 +111,14 @@ class Portal:
                         properties["source_type"] = variant("u", 1 if self.mode == "monitor" else 2)
                     result["streams"] = variant("a(ua{sv})", [(node, properties)])
             elif method == "OpenPipeWireRemote":
-                assert self.mode in ("window", "revoked") and args == (self.sessions[sender], {})
+                assert self.mode in ("window", "revoked", "hidden", "delayed") and args == (self.sessions[sender], {})
                 # The connected descriptor addresses only the private test server.
-                with socket.socket(socket.AF_UNIX) as remote:
-                    remote.connect(str(self.socket))
-                    fds = Gio.UnixFDList.new()
-                    handle = fds.append(remote.fileno())
-                    reply.return_value_with_unix_fd_list(variant("(h)", (handle,)), fds)
+                remote = socket.socket(socket.AF_UNIX)
+                remote.connect(str(self.socket))
+                self.remotes[sender] = remote
+                fds = Gio.UnixFDList.new()
+                handle = fds.append(remote.fileno())
+                reply.return_value_with_unix_fd_list(variant("(h)", (handle,)), fds)
                 if self.mode == "revoked":
                     def revoke():
                         conn.emit_signal(sender, self.sessions[sender], SESSION, "Closed", variant("(a{sv})", ({},)))
@@ -147,11 +158,17 @@ def verify_pixels(filename):
 
 def run_cases(app, root, env, portal):
     call_seq = ["CreateSession", "SelectSources", "Start"]
-    for mode in ("decline_local", "deny", "monitor", "missing", "window", "revoked"):
+    for mode in ("decline_local", "deny", "monitor", "missing", "hidden", "window", "revoked"):
         portal.mode = mode
         portal.calls.clear()
+        portal.closures.clear()
+        old_sessions = set(portal.sessions)
         state = str(root / ("case-" + mode))
-        var = {**env, "XDG_STATE_HOME":state, "FRAMESKALD_FIXTURE_CONSENT":mode}
+        pid_file = root / ("control-" + mode)
+        var = {
+            **env, "XDG_STATE_HOME":state, "FRAMESKALD_FIXTURE_CONSENT":mode,
+            "FRAMESKALD_FIXTURE_CONTROL_PID":str(pid_file),
+        }
         started = time.monotonic()
         r = subprocess.run([app, "window", "12" if mode == "revoked" else "2"], env=var, capture_output=True, text=True, timeout=16)
         elapsed = time.monotonic() - started
@@ -159,22 +176,104 @@ def run_cases(app, root, env, portal):
         assert not portal.errors, portal.errors
         if mode not in ("window", "revoked"):
             assert r.returncode != 0 and files == [], (mode, r.stdout, r.stderr, files)
-            assert portal.calls == ([] if mode == "decline_local" else call_seq), (mode,portal.calls,r.stderr)
+            expected = [] if mode == "decline_local" else call_seq
+            if mode == "hidden":
+                expected = call_seq + ["OpenPipeWireRemote"]
+                assert "did not become a mapped window" in r.stderr, r.stderr
+            assert portal.calls == expected, (mode,portal.calls,r.stderr)
         else:
             assert r.returncode == 0 and len(files) == 1, (r.stdout, r.stderr, portal.calls, files)
             assert portal.calls == call_seq + ["OpenPipeWireRemote"], portal.calls
-            assert portal.closures, "the app did not close the successful portal session"
+            (sender,) = set(portal.sessions) - old_sessions
+            assert portal.closures == {sender}, "the app did not close this portal session"
             assert "Recording window" in r.stderr, r.stderr
             verify_pixels(files[0])
             if mode == "revoked":
                 assert elapsed < 5, "the Closed signal did not stop the encoder"
-        print(f"{mode}: PASS")
+        print(f"{mode}: PASS", flush=True)
+
+    # Keep the normal encoder frozen while testing the application's stop path.
+    # A mock backend deliberately leaves the PipeWire connection open. The app
+    # must close the portal and cut off the FD even while the child cannot handle EOS.
+    portal.mode = "delayed"
+    portal.calls.clear()
+    portal.closures.clear()
+    old_sessions = set(portal.sessions)
+    pid_file = root/"encoder.pid"
+    state = root/"case-delayed"
+    env = {
+        **env, "XDG_STATE_HOME":str(state), "FRAMESKALD_FIXTURE_CONSENT":"delayed",
+        "FRAMESKALD_FIXTURE_CONTROL_PID":str(root/"delayed-control"),
+        "FRAMESKALD_FIXTURE_ENCODER_PID":str(pid_file),
+    }
+    child = subprocess.Popen([app, "window", "15"],env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    encoder_pid = None
+    try:
+        wait_for(lambda: pid_file.is_file() and pid_file.stat().st_size, "encoder process")
+        encoder_pid = int(pid_file.read_text())
+        assert encoder_pid > 1
+        time.sleep(.4)
+        (sender,) = set(portal.remotes) - old_sessions
+        remote = portal.remotes[sender]
+        os.kill(encoder_pid, signal.SIGSTOP)
+        began = time.monotonic()
+        child.terminate()
+        def revoked():
+            if portal.closures != {sender}:
+                return False
+            try:
+                return remote.recv(1, socket.MSG_DONTWAIT | socket.MSG_PEEK) == b""
+            except BlockingIOError:
+                return False
+        wait_for(revoked,"grant socket shutdown despite paused encoder",seconds=.75)
+        assert child.poll() is None, "encoder already finalized instead of remaining delayed"
+        print(f"delayed encoder grant revocation: PASS ({(time.monotonic()-began)*1000:.0f} ms)",flush=True)
+    finally:
+        if encoder_pid is not None:
+            try:
+                os.kill(encoder_pid,signal.SIGCONT)
+            except ProcessLookupError:
+                pass
+        try:
+            child.communicate(timeout=9)
+        except subprocess.TimeoutExpired:
+            child.kill()
+            child.communicate(timeout=3)
+        for remote in portal.remotes.values():
+            remote.close()
 
 
 def main():
-    app = str(Path(sys.argv[1]).resolve(strict=True))
-    # A caller must create a private D-Bus session with dbus-run-session.
-    assert os.getenv("FRAMESKALD_PRIVATE_TEST") == "1"
+    if len(sys.argv) == 2:
+        app = str(Path(sys.argv[1]).resolve(strict=True))
+        with tempfile.TemporaryDirectory(prefix="frameskald-bus-", dir="/tmp") as temp:
+            root = Path(temp)
+            config = root/"bus.conf"
+            # No session activation directories or user bus exist in this bus.
+            config.write_text(f"""<!DOCTYPE busconfig PUBLIC
+                "-//freedesktop//DTD D-Bus Bus Configuration 1.0//EN"
+                "http://www.freedesktop.org/standards/dbus/1.0/busconfig.dtd">
+                <busconfig><type>session</type><listen>unix:path={root/"bus"}</listen>
+                <auth>EXTERNAL</auth><policy context="default"><allow send_destination="*"/>
+                <allow receive_sender="*"/><allow own="*"/></policy></busconfig>""")
+            env = dict(os.environ)
+            for key in ("DBUS_SESSION_BUS_ADDRESS", "DBUS_SESSION_BUS_PID", "DBUS_STARTER_ADDRESS", "DBUS_STARTER_BUS_TYPE"):
+                env.pop(key, None)
+            subprocess.run(
+                ["dbus-run-session","--config-file="+str(config),"--",sys.executable,__file__,
+                 "--in-our-private-bus",str(root),app],
+                env=env, timeout=55, check=True,
+            )
+        return
+    assert len(sys.argv) == 4 and sys.argv[1] == "--in-our-private-bus"
+    outer = Path(sys.argv[2]).resolve(strict=True)
+    expected_address = "unix:path=" + str(outer/"bus")
+    actual_address = os.environ.get("DBUS_SESSION_BUS_ADDRESS","").split(",",1)[0]
+    meta = outer.stat()
+    assert outer.parent == Path("/tmp") and outer.name.startswith("frameskald-bus-")
+    assert meta.st_uid == os.getuid() and stat.S_IMODE(meta.st_mode) == 0o700
+    assert actual_address == expected_address and (outer/"bus").is_socket()
+    app = str(Path(sys.argv[3]).resolve(strict=True))
     with tempfile.TemporaryDirectory(prefix="frameskald-fixture-") as temp, contextlib.ExitStack() as cleanup:
         root = Path(temp)
         config = root / "pw-config"
@@ -188,21 +287,41 @@ def main():
             "#!/bin/sh\n"
             "case $1 in\n"
             "  --question) [ \"$FRAMESKALD_FIXTURE_CONSENT\" != 'decline_local' ] ;;\n"
-            "  --progress) cat >/dev/null ;;\n"
+            "  --progress) printf '%s' \"$$\" > \"$FRAMESKALD_FIXTURE_CONTROL_PID\"; exec cat >/dev/null ;;\n"
             "  *) exit 2 ;;\n"
             "esac\n",
-            encoding="utf-8",
         )
         zenity.chmod(0o700)
+        hyprctl = bin_dir/"hyprctl"
+        hyprctl.write_text(
+            "#!/bin/sh\n"
+            "if [ \"$FRAMESKALD_FIXTURE_CONSENT\" = 'hidden' ] || [ ! -s \"$FRAMESKALD_FIXTURE_CONTROL_PID\" ]; then echo '[]'; exit 0; fi\n"
+            "pid=$(cat \"$FRAMESKALD_FIXTURE_CONTROL_PID\")\n"
+            "case $pid in ''|*[!0-9]*) exit 2;; esac\n"
+            "printf '[{\"pid\":%s,\"mapped\":true,\"hidden\":false,\"monitor\":0}]\\n' \"$pid\"\n",
+        )
+        hyprctl.chmod(0o700)
+        gst = bin_dir/"gst-launch-1.0"
+        real_gst = shutil.which("gst-launch-1.0")
+        assert real_gst is not None
+        gst.write_text(
+            "#!/bin/sh\n"
+            "if [ -n \"$FRAMESKALD_FIXTURE_ENCODER_PID\" ]; then printf '%s' \"$$\" > \"$FRAMESKALD_FIXTURE_ENCODER_PID\"; fi\n"
+            f"exec {real_gst} \"$@\"\n",
+        )
+        gst.chmod(0o700)
         env = {
             **os.environ, "XDG_RUNTIME_DIR":temp, "PIPEWIRE_RUNTIME_DIR":temp,
             "PIPEWIRE_CONFIG_DIR":str(config), "PIPEWIRE_REMOTE":"pipewire-0",
             "XDG_STATE_HOME":str(root/"state"), "XDG_CACHE_HOME":str(root/"cache"),
             "XDG_CONFIG_HOME":str(root/"config"), "GIO_USE_VFS":"local",
-            "WAYLAND_DISPLAY":"nonexistent-frameskald-fixture", "PATH":str(bin_dir)+":"+os.environ["PATH"],
+            "WAYLAND_DISPLAY":"nonexistent-frameskald-fixture",
+            "HYPRLAND_INSTANCE_SIGNATURE":"nonexistent-frameskald-fixture",
+            "PATH":str(bin_dir)+":"+os.environ["PATH"],
         }
         env.pop("DISPLAY",None)
         env.pop("PULSE_SERVER",None)
+        env.pop("FRAMESKALD_FIXTURE_ENCODER_PID",None)
 
         def process(*argv):
             log = cleanup.enter_context((root / f"{argv[0]}-{time.monotonic_ns()}.log").open("w+"))

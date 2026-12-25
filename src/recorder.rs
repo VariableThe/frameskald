@@ -1,12 +1,15 @@
 //! Local recorder: explicit consent, visible stop, and atomic no-clobber output.
 use std::env;
-use std::fs::{self, DirBuilder, File};
+use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-use std::path::{Path, PathBuf};
+use std::os::fd::AsRawFd;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::path::{Component, Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
+use rustix::fs::{Mode as FsMode, OFlags, mkdirat, openat};
+use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getuid, kill_process};
 use tempfile::{Builder, NamedTempFile};
 use tokio::io::AsyncWriteExt;
@@ -79,21 +82,53 @@ fn state_base() -> AppResult<PathBuf> {
     Ok(home.join(".local/state"))
 }
 
-fn clip_dir(base: &Path) -> AppResult<PathBuf> {
-    fs::create_dir_all(base)?;
-    let dir = base.join("frameskald");
-    match DirBuilder::new().mode(0o700).create(&dir) {
-        Ok(()) => {}
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
-        Err(e) => return Err(e.into()),
+struct ClipDir(File);
+
+impl ClipDir {
+    fn anchor(&self) -> PathBuf {
+        PathBuf::from(format!("/proc/self/fd/{}", self.0.as_raw_fd()))
     }
-    let meta = fs::symlink_metadata(&dir)?;
-    if !meta.is_dir() || meta.uid() != getuid().as_raw() || meta.permissions().mode() & 0o077 != 0 {
-        return Err(
-            "FrameSkald's recording folder is not a private directory owned by this user.".into(),
-        );
+}
+
+fn clip_dir(base: &Path) -> AppResult<ClipDir> {
+    let full = base.join("frameskald");
+    let uid = getuid().as_raw();
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let mut dir = File::open("/")?;
+    for (index, component) in full.components().enumerate() {
+        let label = match component {
+            Component::RootDir if index == 0 => continue,
+            Component::Normal(label) => label,
+            _ => {
+                return Err("Recording path must be absolute and cannot traverse a parent.".into());
+            }
+        };
+        let next = match openat(&dir, label, flags, FsMode::empty()) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) => {
+                match mkdirat(&dir, label, FsMode::from_bits_truncate(0o700)) {
+                    Ok(()) | Err(Errno::EXIST) => {}
+                    Err(e) => return Err(e.into()),
+                }
+                openat(&dir, label, flags, FsMode::empty())?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        dir = File::from(next);
+        let meta = dir.metadata()?;
+        let mode = meta.permissions().mode();
+        let owner = meta.uid();
+        let trusted = owner == 0 || owner == uid;
+        let protected = mode & 0o022 == 0 || (owner == 0 && mode & 0o1000 != 0);
+        if !trusted || !protected {
+            return Err("Recording location has an untrusted or writable ancestor.".into());
+        }
     }
-    Ok(dir)
+    let meta = dir.metadata()?;
+    if meta.uid() != uid || meta.permissions().mode() & 0o077 != 0 {
+        return Err("FrameSkald's recording folder must be private and owned by this user.".into());
+    }
+    Ok(ClipDir(dir))
 }
 
 fn new_output(dir: &Path) -> AppResult<NamedTempFile> {
@@ -124,7 +159,7 @@ fn publish_clip(mut file: NamedTempFile, mode: Mode, elapsed: Duration) -> AppRe
         .with_file_name(format!("{}-{name}.webm", mode.label()));
     file.persist_noclobber(&final_path)?;
     Ok(Clip {
-        path: final_path,
+        path: final_path.canonicalize()?,
         bytes,
         elapsed,
     })
@@ -243,6 +278,36 @@ async fn confirm_window(limit: u32, stop: &mut watch::Receiver<bool>) -> AppResu
     }
 }
 
+#[derive(serde::Deserialize)]
+struct ControlWindow {
+    pid: u32,
+    mapped: bool,
+    hidden: bool,
+    monitor: i32,
+}
+
+async fn mapped_control(pid: u32) -> AppResult<bool> {
+    let output = tokio::time::timeout(
+        Duration::from_millis(500),
+        command("hyprctl")
+            .args(["-j", "clients"])
+            .stdin(Stdio::null())
+            .stderr(Stdio::null())
+            .output(),
+    )
+    .await?
+    .map_err(|_| "Hyprland is required to verify visible recording controls.")?;
+    if !output.status.success() || output.stdout.len() > 2 * 1024 * 1024 {
+        return Err("Could not verify the local recording-control window.".into());
+    }
+    // Only use the compositor's PID and visibility fields. Never retain names, titles,
+    // identifiers or content from other applications or return them through MCP.
+    let windows: Vec<ControlWindow> = serde_json::from_slice(&output.stdout)?;
+    Ok(windows
+        .iter()
+        .any(|item| item.pid == pid && item.mapped && !item.hidden && item.monitor >= 0))
+}
+
 struct Indicator {
     process: Child,
     input: ChildStdin,
@@ -274,10 +339,26 @@ impl Indicator {
             .take()
             .ok_or("Recording control could not start.")?;
         let mut indicator = Self { process, input };
+        let pid = indicator
+            .process
+            .id()
+            .ok_or("Recording control could not start.")?;
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let ready = async {
+            loop {
+                if mapped_control(pid).await? {
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+                }
+                if Instant::now() >= deadline {
+                    return Err("The recording control did not become a mapped window.".into());
+                }
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        };
         tokio::select! {
             _ = wait_for_stop(stop) => return Err("Stopped before recording.".into()),
             _ = indicator.process.wait() => return Err("Recording control closed. No recording started.".into()),
-            _ = tokio::time::sleep(Duration::from_millis(200)) => {}
+            result = ready => result?,
         }
         indicator
             .input
@@ -313,12 +394,15 @@ pub async fn record(
         _ = wait_for_stop(&mut stop) => return Err("Stopped before recording.".into()),
         result = check_gstreamer(mode) => result?,
     }
-    if mode == Mode::Window && env::var_os("WAYLAND_DISPLAY").is_none() {
-        return Err("Window mode requires a local Wayland session.".into());
+    if mode == Mode::Window
+        && (env::var_os("WAYLAND_DISPLAY").is_none()
+            || env::var_os("HYPRLAND_INSTANCE_SIGNATURE").is_none())
+    {
+        return Err("Window mode requires a local Hyprland Wayland session.".into());
     }
 
     let dir = clip_dir(&state_base()?)?;
-    let mut grant = if mode == Mode::Window {
+    let grant = if mode == Mode::Window {
         {
             confirm_window(limit, &mut stop).await?;
             Some(WindowGrant::acquire(&mut stop).await?)
@@ -326,31 +410,40 @@ pub async fn record(
     } else {
         None
     };
-    let result = run_capture(mode, limit, &dir, grant.as_mut(), &mut stop, phase).await;
-    if let Some(grant) = grant {
-        grant.release().await;
-    }
-    result
+    run_capture(mode, limit, &dir, grant, &mut stop, phase).await
 }
 
 async fn run_capture(
     mode: Mode,
     limit: u32,
-    dir: &Path,
-    grant: Option<&mut WindowGrant>,
+    dir: &ClipDir,
+    mut grant: Option<WindowGrant>,
     stop: &mut watch::Receiver<bool>,
     phase: watch::Sender<Phase>,
 ) -> AppResult<Clip> {
-    let mut indicator = if mode == Mode::Window {
-        Some(Indicator::show(stop).await?)
-    } else {
-        None
-    };
-    if *stop.borrow() {
-        return Err("Stopped before recording.".into());
+    let setup = async {
+        let indicator = if mode == Mode::Window {
+            Some(Indicator::show(stop).await?)
+        } else {
+            None
+        };
+        if *stop.borrow() {
+            return Err("Stopped before recording.".into());
+        }
+        let output = new_output(&dir.anchor())?;
+        let child = encoder(mode, output.reopen()?, limit, grant.as_ref())?;
+        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((indicator, output, child))
     }
-    let output = new_output(dir)?;
-    let mut child = encoder(mode, output.reopen()?, limit, grant.as_deref())?;
+    .await;
+    let (mut indicator, output, mut child) = match setup {
+        Ok(parts) => parts,
+        Err(error) => {
+            if let Some(grant) = grant {
+                grant.release().await;
+            }
+            return Err(error);
+        }
+    };
     let started = Instant::now();
     phase.send_replace(Phase::Recording(started));
     let hard_limit = Duration::from_secs(u64::from(limit) + u64::from(mode == Mode::Synthetic));
@@ -359,13 +452,13 @@ async fn run_capture(
     let mut timer = tokio::time::interval(Duration::from_secs(1));
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
 
-    let completed = if let (Some(indicator), Some(grant)) = (indicator.as_mut(), grant) {
+    let completed = if let (Some(indicator), Some(grant)) = (indicator.as_mut(), grant.as_mut()) {
         loop {
             tokio::select! {
                 biased;
                 _ = wait_for_stop(stop) => break None,
                 _ = &mut deadline => break None,
-                result = child.wait() => break Some(result?),
+                result = child.wait() => break Some(result),
                 _ = indicator.process.wait() => break None,
                 _ = grant.closed() => break None,
                 _ = timer.tick() => {
@@ -378,15 +471,27 @@ async fn run_capture(
             biased;
             _ = wait_for_stop(stop) => None,
             _ = &mut deadline => None,
-            result = child.wait() => Some(result?),
+            result = child.wait() => Some(result),
         }
     };
     let elapsed = started.elapsed();
     phase.send_replace(Phase::Finalizing);
-    let status = match completed {
-        Some(status) => status,
-        None => stop_encoder(&mut child).await?,
+    let finishing = async {
+        match completed {
+            Some(status) => Ok(status?),
+            None => stop_encoder(&mut child).await,
+        }
     };
+    let revoke = async {
+        if let Some(grant) = grant {
+            grant.release().await;
+        }
+    };
+    // Send EOS and revoke the portal grant concurrently. Never keep capture
+    // open while the encoder finalizes or while the finished clip is written.
+    let (status, ()) = tokio::join!(finishing, revoke);
+    drop(indicator);
+    let status = status?;
     if !status.success() {
         return Err("GStreamer could not finish this recording. Nothing was saved.".into());
     }
@@ -396,6 +501,7 @@ async fn run_capture(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
     use std::io::Write;
     use std::os::unix::fs::symlink;
 
@@ -412,15 +518,32 @@ mod tests {
     fn private_dir_rejects_symlink_and_open_permissions() {
         let tmp = tempfile::tempdir().unwrap();
         let good = clip_dir(tmp.path()).unwrap();
+        let path = tmp.path().join("frameskald");
         assert_eq!(
-            fs::metadata(&good).unwrap().permissions().mode() & 0o777,
+            good.0.metadata().unwrap().permissions().mode() & 0o777,
             0o700
         );
-        fs::set_permissions(&good, fs::Permissions::from_mode(0o755)).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
         assert!(clip_dir(tmp.path()).is_err());
-        fs::remove_dir(&good).unwrap();
-        symlink(tmp.path(), &good).unwrap();
+        fs::remove_dir(&path).unwrap();
+        symlink(tmp.path(), &path).unwrap();
         assert!(clip_dir(tmp.path()).is_err());
+    }
+
+    #[test]
+    fn output_stays_in_an_anchored_directory_if_its_parent_is_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let base = tmp.path().join("state");
+        let moved = tmp.path().join("moved");
+        let good = clip_dir(&base).unwrap();
+        fs::rename(&base, &moved).unwrap();
+        symlink(tmp.path(), &base).unwrap();
+        let mut file = new_output(&good.anchor()).unwrap();
+        file.write_all(&[0x1a, 0x45, 0xdf, 0xa3]).unwrap();
+        file.write_all(&[0; 2000]).unwrap();
+        let clip = publish_clip(file, Mode::Synthetic, Duration::ZERO).unwrap();
+        assert!(clip.path.starts_with(moved.join("frameskald")));
+        assert!(clip_dir(&base).is_err());
     }
 
     #[test]
