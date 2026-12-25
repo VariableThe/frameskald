@@ -12,8 +12,8 @@ use rustix::fs::{Mode as FsMode, OFlags, mkdirat, openat};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getuid, kill_process};
 use tempfile::{Builder, NamedTempFile};
-use tokio::io::{AsyncWrite, AsyncWriteExt};
-use tokio::process::{Child, ChildStdin, Command};
+use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::process::{Child, ChildStdin, ChildStdout, Command};
 use tokio::sync::watch;
 
 use crate::AppResult;
@@ -175,7 +175,17 @@ fn command(program: &str) -> Command {
 async fn check_gstreamer(mode: Mode) -> AppResult<()> {
     let mut elements = vec!["videoconvert", "vp8enc", "webmmux", "filesink"];
     if mode == Mode::Window {
-        elements.extend(["pipewiresrc", "videorate"]);
+        elements.extend([
+            "pipewiresrc",
+            "videorate",
+            "rtpvp8pay",
+            "rtpstreampay",
+            "fdsink",
+            "fdsrc",
+            "rtpstreamdepay",
+            "rtpjitterbuffer",
+            "rtpvp8depay",
+        ]);
     } else {
         elements.push("videotestsrc");
     }
@@ -198,48 +208,166 @@ async fn check_gstreamer(mode: Mode) -> AppResult<()> {
     Ok(())
 }
 
-fn encoder(mode: Mode, outfile: File, limit: u32, grant: Option<&WindowGrant>) -> AppResult<Child> {
-    let mut pipe = command("gst-launch-1.0");
-    pipe.args(["-q", "-e"])
+fn synthetic_encoder(outfile: File, limit: u32) -> AppResult<Child> {
+    Ok(command("gst-launch-1.0")
+        .args(["-q", "-e", "videotestsrc", "is-live=true", "pattern=ball"])
+        .arg(format!("num-buffers={}", limit * 30))
+        .args([
+            "!",
+            "video/x-raw,width=640,height=360,framerate=30/1",
+            "!",
+            "videoconvert",
+            "!",
+            "video/x-raw,format=I420",
+            "!",
+            "vp8enc",
+            "deadline=1",
+            "target-bitrate=4000000",
+            "threads=4",
+            "!",
+            "webmmux",
+            "!",
+            "filesink",
+            "location=/proc/self/fd/1",
+        ])
+        .stdin(Stdio::null())
         .stdout(Stdio::from(outfile))
-        .stderr(Stdio::null());
-    match (mode, grant) {
-        (Mode::Window, Some(grant)) => {
-            // Hold the portal-granted remote as the child's FD 0; never open the default remote.
-            pipe.stdin(Stdio::from(grant.fd.try_clone()?))
-                .args(["pipewiresrc", "fd=0"]);
-            let target = match grant.target {
-                Target::Serial(serial) => format!("target-object={serial}"),
-                Target::Node(node) => format!("path={node}"),
-            };
-            pipe.arg(target)
-                .args(["!", "videorate", "max-rate=30", "!"]);
-        }
-        (Mode::Synthetic, None) => {
-            pipe.stdin(Stdio::null())
-                .args(["videotestsrc", "is-live=true", "pattern=ball"])
-                .arg(format!("num-buffers={}", limit * 30))
-                .args(["!", "video/x-raw,width=640,height=360,framerate=30/1", "!"]);
-        }
-        _ => return Err("No approved window stream.".into()),
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|_| "Could not run the generated video encoder.")?)
+}
+
+// RTP framing is strictly inside process pipes: no socket or network transport.
+// Keep each packet under Linux PIPE_BUF so one nonblocking write admits a complete
+// packet or none of it. The frame depayloader drops an incomplete final video frame.
+const RTP_MTU: usize = 1200;
+const RTP_HEADER: usize = 12;
+
+struct WindowPipeline {
+    ingress: Child,
+    from_ingress: ChildStdout,
+    muxer: Child,
+    to_muxer: ChildStdin,
+}
+
+impl WindowPipeline {
+    fn start(grant: &WindowGrant, output: File) -> AppResult<Self> {
+        let mut muxer = command("gst-launch-1.0")
+            .args(["-q", "fdsrc", "fd=0", "do-timestamp=true", "!",
+                "application/x-rtp-stream,media=video,encoding-name=VP8,clock-rate=90000,payload=96",
+                "!", "rtpstreamdepay", "!", "rtpjitterbuffer", "latency=20", "!", "rtpvp8depay",
+                "!", "webmmux", "!", "filesink", "location=/proc/self/fd/1"])
+            .stdin(Stdio::piped()).stdout(Stdio::from(output)).stderr(Stdio::null())
+            .spawn().map_err(|_| "Could not run the local WebM muxer.")?;
+        let to_muxer = muxer
+            .stdin
+            .take()
+            .ok_or("Could not start the muxer input.")?;
+        let target = match grant.target {
+            Target::Serial(serial) => format!("target-object={serial}"),
+            Target::Node(node) => format!("path={node}"),
+        };
+        // The only child with the portal FD is the live ingress process.
+        let mut ingress = command("gst-launch-1.0")
+            .args(["-q", "pipewiresrc", "fd=0"])
+            .arg(target)
+            .args([
+                "!",
+                "videorate",
+                "max-rate=30",
+                "!",
+                "videoconvert",
+                "!",
+                "video/x-raw,format=I420",
+                "!",
+                "vp8enc",
+                "deadline=1",
+                "target-bitrate=4000000",
+                "threads=4",
+                "!",
+                "rtpvp8pay",
+                "pt=96",
+            ])
+            .arg(format!("mtu={RTP_MTU}"))
+            .args(["!", "rtpstreampay", "!", "fdsink", "fd=1", "sync=false"])
+            .stdin(Stdio::from(grant.fd.try_clone()?))
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|_| "Could not start the PipeWire video source.")?;
+        let from_ingress = ingress
+            .stdout
+            .take()
+            .ok_or("Could not start the PipeWire ingress pipe.")?;
+        Ok(Self {
+            ingress,
+            from_ingress,
+            muxer,
+            to_muxer,
+        })
     }
-    // stdout references an already-open private file, not a path from the portal or client.
-    pipe.args([
-        "videoconvert",
-        "!",
-        "video/x-raw,format=I420",
-        "!",
-        "vp8enc",
-        "deadline=1",
-        "target-bitrate=4000000",
-        "threads=4",
-        "!",
-        "webmmux",
-        "!",
-        "filesink",
-        "location=/proc/self/fd/1",
-    ]);
-    Ok(pipe.spawn().map_err(|_| "Could not run gst-launch-1.0.")?)
+
+    async fn stop_at_fence(
+        self,
+        grant: WindowGrant,
+        status: Option<std::io::Result<ExitStatus>>,
+    ) -> AppResult<ExitStatus> {
+        let Self {
+            mut ingress,
+            from_ingress,
+            mut muxer,
+            to_muxer,
+        } = self;
+        // End the local forwarding gate before revoking, and sever live ingest.
+        // The muxer never holds the portal FD and just receives EOF.
+        drop(from_ingress);
+        drop(to_muxer);
+        let _ = ingress.start_kill();
+        let bounded_reap = tokio::time::timeout(Duration::from_secs(1), ingress.wait());
+        let finalize = async {
+            if let Some(status) = status {
+                return Ok(status?);
+            }
+            match tokio::time::timeout(Duration::from_secs(7), muxer.wait()).await {
+                Ok(result) => Ok(result?),
+                Err(_) => {
+                    muxer.kill().await?;
+                    Err("The muxer did not finish. Nothing was saved.".into())
+                }
+            }
+        };
+        let (status, (), _) = tokio::join!(finalize, grant.release(), bounded_reap);
+        status
+    }
+}
+
+async fn forward_packets(
+    input: &mut (impl AsyncRead + Unpin),
+    output: &mut (impl AsyncWrite + Unpin),
+) -> AppResult<()> {
+    let mut packet = [0u8; RTP_MTU + 2];
+    loop {
+        if let Err(err) = input.read_exact(&mut packet[..2]).await {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+        let n = usize::from(u16::from_be_bytes([packet[0], packet[1]]));
+        if !(RTP_HEADER..=RTP_MTU).contains(&n) {
+            return Err("Invalid video packet size.".into());
+        }
+        if let Err(err) = input.read_exact(&mut packet[2..n + 2]).await {
+            if err.kind() == std::io::ErrorKind::UnexpectedEof {
+                return Ok(());
+            }
+            return Err(err.into());
+        }
+        output.write_all(&packet[..n + 2]).await?;
+        // Even with continuously ready pipes, let cancellation win before reading
+        // or forwarding another packet.
+        tokio::task::yield_now().await;
+    }
 }
 
 async fn stop_encoder(child: &mut Child) -> AppResult<ExitStatus> {
@@ -272,7 +400,7 @@ fn window_confirmation(limit: u32) -> Command {
             "--cancel-label=Decline",
         ])
         .arg(format!(
-            "--text=Allow FrameSkald to ask you to choose one window?\\n\\n\
+            "--text=Allow FrameSkald to ask you to choose one window? \
              No audio or cursor will be captured. The recording stays here and automatically stops \
              after {limit} seconds. A visible Stop button is shown while recording."
         ))
@@ -412,86 +540,88 @@ pub async fn record(
     } else {
         None
     };
-    run_capture(mode, limit, &dir, grant, &mut stop, phase).await
+    match grant {
+        Some(grant) => capture_window(limit, &dir, grant, &mut stop, phase).await,
+        None => capture_synthetic(limit, &dir, &mut stop, phase).await,
+    }
 }
 
-async fn run_capture(
-    mode: Mode,
+async fn capture_synthetic(
     limit: u32,
     dir: &ClipDir,
-    mut grant: Option<WindowGrant>,
+    stop: &mut watch::Receiver<bool>,
+    phase: watch::Sender<Phase>,
+) -> AppResult<Clip> {
+    if *stop.borrow() {
+        return Err("Stopped before recording.".into());
+    }
+    let output = new_output(&dir.anchor())?;
+    let mut child = synthetic_encoder(output.reopen()?, limit)?;
+    let started = Instant::now();
+    phase.send_replace(Phase::Recording(started));
+    let completed = tokio::select! {
+        biased;
+        _ = wait_for_stop(stop) => None,
+        _ = tokio::time::sleep(Duration::from_secs(u64::from(limit)+1)) => None,
+        result = child.wait() => Some(result),
+    };
+    let elapsed = started.elapsed();
+    phase.send_replace(Phase::Finalizing);
+    let status = match completed {
+        Some(result) => result?,
+        None => stop_encoder(&mut child).await?,
+    };
+    if !status.success() {
+        return Err("GStreamer could not finish this recording. Nothing was saved.".into());
+    }
+    publish_clip(output, Mode::Synthetic, elapsed)
+}
+
+async fn capture_window(
+    limit: u32,
+    dir: &ClipDir,
+    mut grant: WindowGrant,
     stop: &mut watch::Receiver<bool>,
     phase: watch::Sender<Phase>,
 ) -> AppResult<Clip> {
     let setup = async {
-        let indicator = if mode == Mode::Window {
-            Some(Indicator::show(stop).await?)
-        } else {
-            None
-        };
+        let indicator = Indicator::show(stop).await?;
         if *stop.borrow() {
             return Err("Stopped before recording.".into());
         }
         let output = new_output(&dir.anchor())?;
-        let child = encoder(mode, output.reopen()?, limit, grant.as_ref())?;
-        Ok::<_, Box<dyn std::error::Error + Send + Sync>>((indicator, output, child))
+        let pipeline = WindowPipeline::start(&grant, output.reopen()?)?;
+        Ok((indicator, output, pipeline))
     }
     .await;
-    let (mut indicator, output, mut child) = match setup {
+    let (mut indicator, output, mut pipeline) = match setup {
         Ok(parts) => parts,
-        Err(error) => {
-            if let Some(grant) = grant {
-                grant.release().await;
-            }
-            return Err(error);
+        Err(e) => {
+            grant.release().await;
+            return Err(e);
         }
     };
     let started = Instant::now();
     phase.send_replace(Phase::Recording(started));
-    let hard_limit = Duration::from_secs(u64::from(limit) + u64::from(mode == Mode::Synthetic));
-    let deadline = tokio::time::sleep(hard_limit);
-    tokio::pin!(deadline);
-    let completed = if let (Some(indicator), Some(grant)) = (indicator.as_mut(), grant.as_mut()) {
-        tokio::select! {
-            biased;
-            _ = wait_for_stop(stop) => None,
-            _ = &mut deadline => None,
-            _ = indicator.process.wait() => None,
-            _ = grant.closed() => None,
-            _ = indicator.watcher.until_unreachable(&indicator.key) => None,
-            _ = update_timer(&mut indicator.input, started) => None,
-            result = child.wait() => Some(result),
-        }
-    } else {
-        tokio::select! {
-            biased;
-            _ = wait_for_stop(stop) => None,
-            _ = &mut deadline => None,
-            result = child.wait() => Some(result),
-        }
+    let completed = tokio::select! {
+        biased;
+        _ = wait_for_stop(stop) => None,
+        _ = tokio::time::sleep(Duration::from_secs(u64::from(limit))) => None,
+        _ = indicator.process.wait() => None,
+        _ = grant.closed() => None,
+        _ = indicator.watcher.until_unreachable(&indicator.key) => None,
+        _ = update_timer(&mut indicator.input, started) => None,
+        result = pipeline.muxer.wait() => Some(result),
+        _ = forward_packets(&mut pipeline.from_ingress, &mut pipeline.to_muxer) => None,
     };
     let elapsed = started.elapsed();
     phase.send_replace(Phase::Finalizing);
-    let finishing = async {
-        match completed {
-            Some(status) => Ok(status?),
-            None => stop_encoder(&mut child).await,
-        }
-    };
-    let revoke = async {
-        if let Some(grant) = grant {
-            grant.release().await;
-        }
-    };
-    // Send EOS and revoke the portal grant concurrently. Never keep capture
-    // open while the encoder finalizes or while the finished clip is written.
-    let (status, ()) = tokio::join!(finishing, revoke);
+    let status = pipeline.stop_at_fence(grant, completed).await?;
     drop(indicator);
-    let status = status?;
     if !status.success() {
-        return Err("GStreamer could not finish this recording. Nothing was saved.".into());
+        return Err("The local WebM muxer could not finish. Nothing was saved.".into());
     }
-    publish_clip(output, mode, elapsed)
+    publish_clip(output, Mode::Window, elapsed)
 }
 
 #[cfg(test)]
@@ -530,11 +660,57 @@ mod tests {
         assert_eq!(
             args.iter().find_map(|arg| arg.strip_prefix("--text=")),
             Some(concat!(
-                "Allow FrameSkald to ask you to choose one window?\\n\\n",
+                "Allow FrameSkald to ask you to choose one window? ",
                 "No audio or cursor will be captured. The recording stays here and automatically stops ",
                 "after 42 seconds. A visible Stop button is shown while recording."
             ))
         );
+    }
+
+    #[tokio::test]
+    async fn stop_gate_admits_no_packet_after_cancellation() {
+        let (mut source, mut input) = tokio::io::duplex(4096);
+        let (mut output, mut mux_input) = tokio::io::duplex(4096);
+        let (tx, mut cancel) = watch::channel(false);
+        let gate = tokio::spawn(async move {
+            tokio::select! {
+                biased;
+                _ = wait_for_stop(&mut cancel) => Ok(()),
+                result = forward_packets(&mut input, &mut output) => result,
+            }
+        });
+        let mut early = [1u8; RTP_HEADER + 2];
+        early[..2].copy_from_slice(&(RTP_HEADER as u16).to_be_bytes());
+        source.write_all(&early).await.unwrap();
+        let mut found = [0u8; RTP_HEADER + 2];
+        mux_input.read_exact(&mut found).await.unwrap();
+        assert_eq!(found, early);
+
+        let mut late = [9u8; RTP_HEADER + 2];
+        late[..2].copy_from_slice(&(RTP_HEADER as u16).to_be_bytes());
+        tx.send_replace(true);
+        // Bytes already arriving in the source pipe must not reach the muxer.
+        let _ = source.write_all(&late).await;
+        gate.await.unwrap().unwrap();
+        let mut remainder = Vec::new();
+        mux_input.read_to_end(&mut remainder).await.unwrap();
+        assert!(remainder.is_empty());
+    }
+
+    #[tokio::test]
+    async fn truncated_or_oversized_packets_never_reach_muxer() {
+        for (source, error) in [
+            ([0u8, RTP_HEADER as u8, 1, 2], false),
+            ([0xff, 0xff, 1, 2], true),
+        ] {
+            let mut input = source.as_slice();
+            let mut output = Vec::new();
+            assert_eq!(
+                forward_packets(&mut input, &mut output).await.is_err(),
+                error
+            );
+            assert!(output.is_empty());
+        }
     }
 
     #[test]

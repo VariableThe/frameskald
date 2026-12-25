@@ -285,19 +285,21 @@ def run_cases(app, root, env, portal, control):
                     child.kill()
                     child.communicate(timeout=3)
 
-    # Keep the normal encoder frozen while testing the application's stop path.
+    # Keep the local WebM muxer frozen while testing the application's stop path.
     # A mock backend deliberately leaves the PipeWire connection open. The app
-    # must close the portal and cut off the FD even while the child cannot handle EOS.
+    # must close the portal and cut off the FD even while the muxer cannot handle EOF.
     portal.mode = "delayed"
     portal.calls.clear()
     portal.closures.clear()
     old_sessions = set(portal.sessions)
-    pid_file = root/"encoder.pid"
+    pid_file = root/"muxer.pid"
+    ingress_file = root/"ingress.pid"
     state = root/"case-delayed"
     env = {
         **env, "XDG_STATE_HOME":str(state), "FRAMESKALD_FIXTURE_CONSENT":"delayed",
         "FRAMESKALD_FIXTURE_CONTROL_PID":str(root/"delayed-control"),
         "FRAMESKALD_FIXTURE_ENCODER_PID":str(pid_file),
+        "FRAMESKALD_FIXTURE_INGRESS_PID":str(ingress_file),
     }
     control.marker, control.mode = Path(env["FRAMESKALD_FIXTURE_CONTROL_PID"]), "normal"
     child = subprocess.Popen([app, "window", "15"],env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
@@ -306,7 +308,11 @@ def run_cases(app, root, env, portal, control):
         wait_for(lambda: pid_file.is_file() and pid_file.stat().st_size, "encoder process")
         encoder_pid = int(pid_file.read_text())
         assert encoder_pid > 1
-        time.sleep(.4)
+        wait_for(lambda: ingress_file.is_file() and ingress_file.stat().st_size, "source process")
+        ingress_pid = int(ingress_file.read_text())
+        assert ingress_pid > 1 and ingress_pid != encoder_pid
+        # Allow enough red frames to populate the recording before freezing the muxer.
+        time.sleep(1.15)
         (sender,) = set(portal.remotes) - old_sessions
         remote = portal.remotes[sender]
         os.kill(encoder_pid, signal.SIGSTOP)
@@ -320,8 +326,9 @@ def run_cases(app, root, env, portal, control):
             except BlockingIOError:
                 return False
         wait_for(revoked,"grant socket shutdown despite paused encoder",seconds=.75)
-        assert child.poll() is None, "encoder already finalized instead of remaining delayed"
-        print(f"delayed encoder grant revocation: PASS ({(time.monotonic()-began)*1000:.0f} ms)",flush=True)
+        assert child.poll() is None, "muxer already finalized instead of remaining delayed"
+        wait_for(lambda: not Path(f"/proc/{ingress_pid}").exists(), "live source was not terminated", seconds=.75)
+        print(f"frozen muxer grant revocation: PASS ({(time.monotonic()-began)*1000:.0f} ms)",flush=True)
     finally:
         if encoder_pid is not None:
             try:
@@ -329,12 +336,16 @@ def run_cases(app, root, env, portal, control):
             except ProcessLookupError:
                 pass
         try:
-            child.communicate(timeout=9)
+            stdout, stderr = child.communicate(timeout=9)
         except subprocess.TimeoutExpired:
             child.kill()
-            child.communicate(timeout=3)
+            stdout, stderr = child.communicate(timeout=3)
         for remote in portal.remotes.values():
             remote.close()
+    assert child.returncode == 0, (stdout, stderr)
+    (clip,) = list((state/"frameskald").glob("*"))
+    verify_pixels(clip)
+    print("frozen muxer saved a valid clip on resume: PASS", flush=True)
 
 
 def main():
@@ -391,7 +402,10 @@ def main():
         assert real_gst is not None
         gst.write_text(
             "#!/bin/sh\n"
-            "if [ -n \"$FRAMESKALD_FIXTURE_ENCODER_PID\" ]; then printf '%s' \"$$\" > \"$FRAMESKALD_FIXTURE_ENCODER_PID\"; fi\n"
+            "case \" $* \" in\n"
+            "  *' fdsrc '*) if [ -n \"$FRAMESKALD_FIXTURE_ENCODER_PID\" ]; then printf '%s' \"$$\" > \"$FRAMESKALD_FIXTURE_ENCODER_PID\"; fi ;;\n"
+            "  *' pipewiresrc '*) if [ -n \"$FRAMESKALD_FIXTURE_INGRESS_PID\" ]; then printf '%s' \"$$\" > \"$FRAMESKALD_FIXTURE_INGRESS_PID\"; fi ;;\n"
+            "esac\n"
             f"exec {real_gst} \"$@\"\n",
         )
         gst.chmod(0o700)
@@ -407,6 +421,7 @@ def main():
         env.pop("DISPLAY",None)
         env.pop("PULSE_SERVER",None)
         env.pop("FRAMESKALD_FIXTURE_ENCODER_PID",None)
+        env.pop("FRAMESKALD_FIXTURE_INGRESS_PID",None)
 
         def process(*argv):
             log = cleanup.enter_context((root / f"{argv[0]}-{time.monotonic_ns()}.log").open("w+"))
