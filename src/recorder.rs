@@ -259,14 +259,34 @@ async fn stop_encoder(child: &mut Child) -> AppResult<ExitStatus> {
     }
 }
 
-async fn confirm_window(limit: u32, stop: &mut watch::Receiver<bool>) -> AppResult<()> {
-    let mut confirmation = command("zenity").args([
-        "--question", "--title=FrameSkald", "--width=360", "--no-markup",
-        "--default-cancel", "--ok-label=Choose window", "--cancel-label=Decline",
-    ]).arg(format!("Allow FrameSkald to ask you to choose one window?\n\nNo audio or cursor will be captured. The recording stays here and automatically stops after {limit} seconds. A visible Stop button is shown while recording."))
+fn window_confirmation(limit: u32) -> Command {
+    let mut dialog = command("zenity");
+    dialog
+        .args([
+            "--question",
+            "--title=FrameSkald",
+            "--width=360",
+            "--no-markup",
+            "--default-cancel",
+            "--ok-label=Choose window",
+            "--cancel-label=Decline",
+        ])
+        .arg(format!(
+            "--text=Allow FrameSkald to ask you to choose one window?\\n\\n\
+             No audio or cursor will be captured. The recording stays here and automatically stops \
+             after {limit} seconds. A visible Stop button is shown while recording."
+        ))
         .env("GDK_BACKEND", "wayland")
-        .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
-        .spawn().map_err(|_| "Zenity is required for local recording consent.")?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    dialog
+}
+
+async fn confirm_window(limit: u32, stop: &mut watch::Receiver<bool>) -> AppResult<()> {
+    let mut confirmation = window_confirmation(limit)
+        .spawn()
+        .map_err(|_| "Zenity is required for local recording consent.")?;
     let answer = tokio::select! {
         biased;
         _ = wait_for_stop(stop) => return Err("Stopped before consent.".into()),
@@ -491,6 +511,30 @@ mod tests {
                 _ = tokio::time::sleep(Duration::from_millis(15)) => {},
             }
         }).await.unwrap();
+    }
+
+    #[test]
+    fn native_consent_text_is_a_named_plain_text_argument_with_full_scope() {
+        let dialog = window_confirmation(42);
+        let args: Vec<&str> = dialog
+            .as_std()
+            .get_args()
+            .map(|arg| arg.to_str().unwrap())
+            .collect();
+        assert!(args.iter().all(|arg| arg.starts_with("--")));
+        assert!(args.contains(&"--question"));
+        assert!(args.contains(&"--no-markup"));
+        assert!(args.contains(&"--default-cancel"));
+        assert!(args.contains(&"--ok-label=Choose window"));
+        assert!(args.contains(&"--cancel-label=Decline"));
+        assert_eq!(
+            args.iter().find_map(|arg| arg.strip_prefix("--text=")),
+            Some(concat!(
+                "Allow FrameSkald to ask you to choose one window?\\n\\n",
+                "No audio or cursor will be captured. The recording stays here and automatically stops ",
+                "after 42 seconds. A visible Stop button is shown while recording."
+            ))
+        );
     }
 
     #[test]
