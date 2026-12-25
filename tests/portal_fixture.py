@@ -7,6 +7,7 @@ import stat
 from pathlib import Path
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
 import tempfile
@@ -111,7 +112,7 @@ class Portal:
                         properties["source_type"] = variant("u", 1 if self.mode == "monitor" else 2)
                     result["streams"] = variant("a(ua{sv})", [(node, properties)])
             elif method == "OpenPipeWireRemote":
-                assert self.mode in ("window", "revoked", "hidden", "delayed") and args == (self.sessions[sender], {})
+                assert self.mode in ("window", "revoked", "hidden", "delayed", "workspace_lost", "disappeared", "no_input", "session_lost") and args == (self.sessions[sender], {})
                 # The connected descriptor addresses only the private test server.
                 remote = socket.socket(socket.AF_UNIX)
                 remote.connect(str(self.socket))
@@ -132,6 +133,56 @@ class Portal:
         except Exception as error:
             self.errors.append(error)
             reply.return_dbus_error("org.freedesktop.portal.Error.Failed", "Mock portal assertion failed")
+
+
+class ControlMock:
+    request = b"[[BATCH]]j/clients;j/monitors"
+
+    def __init__(self, runtime, cleanup):
+        root = runtime/"hypr"/"frameskald-fixture"
+        root.mkdir(parents=True, mode=0o700)
+        self.path = root/".socket.sock"
+        self.marker = None
+        self.mode = "normal"
+
+        class Handler(socketserver.BaseRequestHandler):
+            def handle(self):
+                self.request.settimeout(.25)
+                data = b""
+                while len(data) < len(ControlMock.request):
+                    chunk = self.request.recv(128)
+                    if not chunk:
+                        return
+                    data += chunk
+                if data == ControlMock.request:
+                    self.request.sendall(self.server.control.snapshot())
+
+        self.server = socketserver.UnixStreamServer(str(self.path), Handler)
+        self.server.control = self
+        self.thread = threading.Thread(target=self.server.serve_forever, daemon=True)
+        self.thread.start()
+        cleanup.callback(self.server.server_close)
+        cleanup.callback(self.server.shutdown)
+
+    def snapshot(self):
+        clients = []
+        if self.marker and self.marker.is_file() and self.mode not in ("hidden", "disappeared"):
+            try:
+                pid = int(self.marker.read_text())
+            except ValueError:
+                # The test controller may still be writing its PID.
+                pid = None
+            if pid:
+                clients.append({
+                    "pid":pid,"address":"0x42","stableId":"synthetic-control","mapped":True,
+                    "hidden":False,"visible":True,"acceptsInput":self.mode != "no_input",
+                    "monitor":0,"size":[360,120],"workspace":{"id":1},"pinned":False,
+                })
+        monitors = [{
+            "id":0,"disabled":False,"dpmsStatus":True,"specialWorkspace":{"id":0},
+            "activeWorkspace":{"id":2 if self.mode == "workspace_lost" else 1},
+        }]
+        return (json.dumps(clients)+"\n"+json.dumps(monitors)).encode()
 
 
 def wait_for(test, label, seconds=6):
@@ -156,7 +207,7 @@ def verify_pixels(filename):
     assert len(pixel) == 3 and pixel[0] > 170 and pixel[1] < 70 and pixel[2] < 70, pixel
 
 
-def run_cases(app, root, env, portal):
+def run_cases(app, root, env, portal, control):
     call_seq = ["CreateSession", "SelectSources", "Start"]
     for mode in ("decline_local", "deny", "monitor", "missing", "hidden", "window", "revoked"):
         portal.mode = mode
@@ -165,6 +216,7 @@ def run_cases(app, root, env, portal):
         old_sessions = set(portal.sessions)
         state = str(root / ("case-" + mode))
         pid_file = root / ("control-" + mode)
+        control.marker, control.mode = pid_file, ("hidden" if mode == "hidden" else "normal")
         var = {
             **env, "XDG_STATE_HOME":state, "FRAMESKALD_FIXTURE_CONSENT":mode,
             "FRAMESKALD_FIXTURE_CONTROL_PID":str(pid_file),
@@ -179,7 +231,7 @@ def run_cases(app, root, env, portal):
             expected = [] if mode == "decline_local" else call_seq
             if mode == "hidden":
                 expected = call_seq + ["OpenPipeWireRemote"]
-                assert "did not become a mapped window" in r.stderr, r.stderr
+                assert "did not become reachable" in r.stderr, r.stderr
             assert portal.calls == expected, (mode,portal.calls,r.stderr)
         else:
             assert r.returncode == 0 and len(files) == 1, (r.stdout, r.stderr, portal.calls, files)
@@ -191,6 +243,47 @@ def run_cases(app, root, env, portal):
             if mode == "revoked":
                 assert elapsed < 5, "the Closed signal did not stop the encoder"
         print(f"{mode}: PASS", flush=True)
+
+    for mode in ("disappeared", "no_input", "workspace_lost", "session_lost"):
+        portal.mode = mode
+        portal.calls.clear()
+        portal.closures.clear()
+        old_sessions = set(portal.sessions)
+        marker, encoder = root/("control-"+mode), root/("encoder-"+mode)
+        control.marker, control.mode = marker, "normal"
+        state = root/("case-"+mode)
+        var = {
+            **env,"XDG_STATE_HOME":str(state),"FRAMESKALD_FIXTURE_CONSENT":mode,
+            "FRAMESKALD_FIXTURE_CONTROL_PID":str(marker),"FRAMESKALD_FIXTURE_ENCODER_PID":str(encoder),
+        }
+        child = subprocess.Popen([app, "window", "12"],env=var, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        retired = control.path.with_suffix(".retired")
+        try:
+            wait_for(lambda: encoder.is_file() and encoder.stat().st_size, "recording encoder")
+            (sender,) = set(portal.remotes) - old_sessions
+            time.sleep(.4)
+            began = time.monotonic()
+            if mode == "session_lost":
+                control.path.rename(retired)
+            else:
+                control.mode = mode
+            wait_for(lambda: portal.closures == {sender}, mode, seconds=.85)
+            stopped_ms = (time.monotonic() - began) * 1000
+            stdout, stderr = child.communicate(timeout=9)
+            assert child.returncode==0 and b"Recording window" in stderr, (stdout, stderr)
+            (clip,) = list((state/"frameskald").glob("*"))
+            verify_pixels(clip)
+            print(f"{mode}: PASS (close requested within {stopped_ms:.0f} ms)", flush=True)
+        finally:
+            if retired.exists():
+                retired.rename(control.path)
+            if child.poll() is None:
+                child.terminate()
+                try:
+                    child.communicate(timeout=9)
+                except subprocess.TimeoutExpired:
+                    child.kill()
+                    child.communicate(timeout=3)
 
     # Keep the normal encoder frozen while testing the application's stop path.
     # A mock backend deliberately leaves the PipeWire connection open. The app
@@ -206,6 +299,7 @@ def run_cases(app, root, env, portal):
         "FRAMESKALD_FIXTURE_CONTROL_PID":str(root/"delayed-control"),
         "FRAMESKALD_FIXTURE_ENCODER_PID":str(pid_file),
     }
+    control.marker, control.mode = Path(env["FRAMESKALD_FIXTURE_CONTROL_PID"]), "normal"
     child = subprocess.Popen([app, "window", "15"],env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
     encoder_pid = None
     try:
@@ -262,7 +356,7 @@ def main():
             subprocess.run(
                 ["dbus-run-session","--config-file="+str(config),"--",sys.executable,__file__,
                  "--in-our-private-bus",str(root),app],
-                env=env, timeout=55, check=True,
+                env=env, timeout=70, check=True,
             )
         return
     assert len(sys.argv) == 4 and sys.argv[1] == "--in-our-private-bus"
@@ -292,15 +386,6 @@ def main():
             "esac\n",
         )
         zenity.chmod(0o700)
-        hyprctl = bin_dir/"hyprctl"
-        hyprctl.write_text(
-            "#!/bin/sh\n"
-            "if [ \"$FRAMESKALD_FIXTURE_CONSENT\" = 'hidden' ] || [ ! -s \"$FRAMESKALD_FIXTURE_CONTROL_PID\" ]; then echo '[]'; exit 0; fi\n"
-            "pid=$(cat \"$FRAMESKALD_FIXTURE_CONTROL_PID\")\n"
-            "case $pid in ''|*[!0-9]*) exit 2;; esac\n"
-            "printf '[{\"pid\":%s,\"mapped\":true,\"hidden\":false,\"monitor\":0}]\\n' \"$pid\"\n",
-        )
-        hyprctl.chmod(0o700)
         gst = bin_dir/"gst-launch-1.0"
         real_gst = shutil.which("gst-launch-1.0")
         assert real_gst is not None
@@ -316,7 +401,7 @@ def main():
             "XDG_STATE_HOME":str(root/"state"), "XDG_CACHE_HOME":str(root/"cache"),
             "XDG_CONFIG_HOME":str(root/"config"), "GIO_USE_VFS":"local",
             "WAYLAND_DISPLAY":"nonexistent-frameskald-fixture",
-            "HYPRLAND_INSTANCE_SIGNATURE":"nonexistent-frameskald-fixture",
+            "HYPRLAND_INSTANCE_SIGNATURE":"frameskald-fixture",
             "PATH":str(bin_dir)+":"+os.environ["PATH"],
         }
         env.pop("DISPLAY",None)
@@ -361,11 +446,12 @@ def main():
 
         red = wait_for(nodes,"synthetic red and green video sources")["fixture-red"]
         portal = Portal(env, pw_socket, red)
+        control = ControlMock(root, cleanup)
         loop = GLib.MainLoop()
         outcome = []
         def cases():
             try:
-                run_cases(app, root, env, portal)
+                run_cases(app, root, env, portal, control)
             except Exception as error:
                 outcome.append(error)
             finally:

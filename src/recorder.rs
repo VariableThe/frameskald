@@ -12,11 +12,12 @@ use rustix::fs::{Mode as FsMode, OFlags, mkdirat, openat};
 use rustix::io::Errno;
 use rustix::process::{Pid, Signal, getuid, kill_process};
 use tempfile::{Builder, NamedTempFile};
-use tokio::io::AsyncWriteExt;
+use tokio::io::{AsyncWrite, AsyncWriteExt};
 use tokio::process::{Child, ChildStdin, Command};
 use tokio::sync::watch;
 
 use crate::AppResult;
+use crate::control::{ControlKey, StopWatch};
 use crate::portal::{Target, WindowGrant, wait_for_stop};
 
 pub const DEFAULT_SECONDS: u32 = 120;
@@ -278,39 +279,11 @@ async fn confirm_window(limit: u32, stop: &mut watch::Receiver<bool>) -> AppResu
     }
 }
 
-#[derive(serde::Deserialize)]
-struct ControlWindow {
-    pid: u32,
-    mapped: bool,
-    hidden: bool,
-    monitor: i32,
-}
-
-async fn mapped_control(pid: u32) -> AppResult<bool> {
-    let output = tokio::time::timeout(
-        Duration::from_millis(500),
-        command("hyprctl")
-            .args(["-j", "clients"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output(),
-    )
-    .await?
-    .map_err(|_| "Hyprland is required to verify visible recording controls.")?;
-    if !output.status.success() || output.stdout.len() > 2 * 1024 * 1024 {
-        return Err("Could not verify the local recording-control window.".into());
-    }
-    // Only use the compositor's PID and visibility fields. Never retain names, titles,
-    // identifiers or content from other applications or return them through MCP.
-    let windows: Vec<ControlWindow> = serde_json::from_slice(&output.stdout)?;
-    Ok(windows
-        .iter()
-        .any(|item| item.pid == pid && item.mapped && !item.hidden && item.monitor >= 0))
-}
-
 struct Indicator {
     process: Child,
     input: ChildStdin,
+    watcher: StopWatch,
+    key: ControlKey,
 }
 
 impl Indicator {
@@ -334,51 +307,60 @@ impl Indicator {
             .stderr(Stdio::null())
             .spawn()
             .map_err(|_| "Zenity is required for visible recording controls.")?;
-        let input = process
+        let mut input = process
             .stdin
             .take()
             .ok_or("Recording control could not start.")?;
-        let mut indicator = Self { process, input };
-        let pid = indicator
-            .process
-            .id()
-            .ok_or("Recording control could not start.")?;
+        let pid = process.id().ok_or("Recording control could not start.")?;
+        let watcher = StopWatch::local()?;
         let deadline = Instant::now() + Duration::from_secs(4);
         let ready = async {
             loop {
-                if mapped_control(pid).await? {
-                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(());
+                if let Some(key) = watcher.control(pid).await? {
+                    return Ok::<_, Box<dyn std::error::Error + Send + Sync>>(key);
                 }
                 if Instant::now() >= deadline {
-                    return Err("The recording control did not become a mapped window.".into());
+                    return Err("The recording control did not become reachable.".into());
                 }
-                tokio::time::sleep(Duration::from_millis(50)).await;
+                tokio::time::sleep(Duration::from_millis(70)).await;
             }
         };
-        tokio::select! {
+        let key = tokio::select! {
+            biased;
             _ = wait_for_stop(stop) => return Err("Stopped before recording.".into()),
-            _ = indicator.process.wait() => return Err("Recording control closed. No recording started.".into()),
+            _ = process.wait() => return Err("Recording control closed. No recording started.".into()),
             result = ready => result?,
+        };
+        // A blocked indicator pipe must never delay cancellation.
+        tokio::select! {
+            biased;
+            _ = wait_for_stop(stop) => return Err("Stopped before recording.".into()),
+            result = tokio::time::timeout(Duration::from_millis(200),
+                input.write_all(b"# Recording selected window | 00:00\n")) => result??,
         }
-        indicator
-            .input
-            .write_all(b"# Recording selected window | 00:00\n")
-            .await?;
-        Ok(indicator)
-    }
 
-    async fn update(&mut self, elapsed: u64) -> AppResult<()> {
+        Ok(Self {
+            process,
+            input,
+            watcher,
+            key,
+        })
+    }
+}
+
+async fn update_timer(input: &mut (impl AsyncWrite + Unpin), started: Instant) -> AppResult<()> {
+    let mut timer = tokio::time::interval(Duration::from_secs(1));
+    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        timer.tick().await;
+        let elapsed = started.elapsed().as_secs();
         let text = format!(
             "# Recording selected window | {:02}:{:02}\n",
             elapsed / 60,
             elapsed % 60
         );
-        tokio::time::timeout(
-            Duration::from_millis(500),
-            self.input.write_all(text.as_bytes()),
-        )
-        .await??;
-        Ok(())
+        tokio::time::timeout(Duration::from_millis(250), input.write_all(text.as_bytes()))
+            .await??;
     }
 }
 
@@ -449,22 +431,16 @@ async fn run_capture(
     let hard_limit = Duration::from_secs(u64::from(limit) + u64::from(mode == Mode::Synthetic));
     let deadline = tokio::time::sleep(hard_limit);
     tokio::pin!(deadline);
-    let mut timer = tokio::time::interval(Duration::from_secs(1));
-    timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
     let completed = if let (Some(indicator), Some(grant)) = (indicator.as_mut(), grant.as_mut()) {
-        loop {
-            tokio::select! {
-                biased;
-                _ = wait_for_stop(stop) => break None,
-                _ = &mut deadline => break None,
-                result = child.wait() => break Some(result),
-                _ = indicator.process.wait() => break None,
-                _ = grant.closed() => break None,
-                _ = timer.tick() => {
-                    if indicator.update(started.elapsed().as_secs()).await.is_err() { break None; }
-                }
-            }
+        tokio::select! {
+            biased;
+            _ = wait_for_stop(stop) => None,
+            _ = &mut deadline => None,
+            _ = indicator.process.wait() => None,
+            _ = grant.closed() => None,
+            _ = indicator.watcher.until_unreachable(&indicator.key) => None,
+            _ = update_timer(&mut indicator.input, started) => None,
+            result = child.wait() => Some(result),
         }
     } else {
         tokio::select! {
@@ -504,6 +480,18 @@ mod tests {
     use std::fs;
     use std::io::Write;
     use std::os::unix::fs::symlink;
+
+    #[tokio::test]
+    async fn a_blocked_timer_write_remains_cancelable() {
+        let (mut writer, _unread) = tokio::io::duplex(1);
+        let start = Instant::now();
+        tokio::time::timeout(Duration::from_millis(100), async {
+            tokio::select! {
+                result = update_timer(&mut writer, start) => panic!("timer should not have finished: {result:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(15)) => {},
+            }
+        }).await.unwrap();
+    }
 
     #[test]
     fn duration_limits() {

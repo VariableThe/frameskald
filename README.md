@@ -6,7 +6,7 @@ Inspired by the workflow of Clot on macOS. This is an independent Rust project; 
 
 ## Try it
 
-Requires Linux, Rust 1.87+, GStreamer with the tools, base and good plugins. Real window mode currently requires Hyprland, `hyprctl`, `xdg-desktop-portal-hyprland`, PipeWire, the GStreamer PipeWire plugin, and Zenity. FrameSkald checks that its Stop window is mapped before it starts consuming the stream.
+Requires Linux, Rust 1.87+, GStreamer with the tools, base and good plugins. Real window mode currently requires a local Hyprland session, `xdg-desktop-portal-hyprland`, PipeWire, the GStreamer PipeWire plugin, and Zenity. FrameSkald checks that its exact Stop window is visible and accepts input before capture and rechecks throughout. The check uses a bounded, read-only Hyprland query. If the window closes, becomes unreachable, or Hyprland loses the recording session, capture stops immediately.
 
 ```sh
 cargo build --locked
@@ -26,6 +26,6 @@ The tools are `discover`, `record_start`, `record_status` and `record_stop`. Sta
 
 No monitor or region capture, microphone, system audio, remote controls, text overlays or editing. The portal must identify the selected source as exactly one window. A successful but ambiguous or non-window response is rejected, even if the compositor's chooser shows more options. On Hyprland, geometry and workspace capture cannot be distinguished with the common source type used by its backend.
 
-Verification uses the CLI against generated footage and a private integration fixture with a mock portal and real PipeWire/GStreamer. Hosted CI runs the Rust and generated CLI tests; the full private portal fixture is a separate local check. A live chooser walkthrough with a non-sensitive test window remains to be done. See [CONTRIBUTING.md](CONTRIBUTING.md).
+Verification uses the CLI against generated footage and a private integration fixture with a mock portal and real PipeWire/GStreamer. Hosted CI runs the Rust and generated CLI tests; the full private portal fixture is a separate local check. The real Stop dialog and its workspace reachability were checked separately on an isolated Hyprland compositor. The full live chooser-to-recording flow with a non-sensitive test window has not been exercised. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
 No license has been selected for this repository yet.

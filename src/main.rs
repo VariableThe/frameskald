@@ -1,4 +1,5 @@
 //! FrameSkald entry point.
+mod control;
 mod mcp;
 mod portal;
 mod recorder;
