@@ -1,0 +1,6 @@
+/target/
+*.webm
+*.webm.part
+__pycache__/
+*.pyc
+/.env
